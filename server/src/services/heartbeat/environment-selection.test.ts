@@ -12,7 +12,14 @@ import { executionWorkspaceService } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
-import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
+import {
+  canInheritPredecessorExecutionWorkspace,
+  isReusableInheritedPredecessorWorkspace,
+  resolvePredecessorExecutionWorkspaceId,
+  selectHeartbeatEnvironment,
+  shouldRejectPredecessorWorkspaceMismatch,
+  type HeartbeatEnvironmentSelectionInput,
+} from "./environment-selection.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("heartbeat environment selection boundary", () => {
@@ -203,5 +210,357 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
       expect(result.nativeChatWorkspaceScope?.projectId).toBe(project.id);
       expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].executionWorkspaceId).toBeNull();
     }
+  });
+
+  it("inherits the parent execution workspace on first run when the child has no explicit workspace selection", async () => {
+    const { input, project } = await fixture();
+    const [parent] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Parent task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const parentWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: parent.id,
+      name: "Parent workspace A",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      cwd: home,
+    });
+    if (!parentWorkspace) throw new Error("Parent workspace fixture was not created");
+    input.task.predecessorExecutionWorkspaceId = parentWorkspace.id;
+
+    const result = await selectHeartbeatEnvironment(db, input);
+
+    expect(result.existingExecutionWorkspace?.id).toBe(parentWorkspace.id);
+    expect(result.reusableExistingExecutionWorkspace?.id).toBe(parentWorkspace.id);
+    expect(result.requestedShouldReuseExisting).toBe(true);
+  });
+
+  it("does not inherit the parent execution workspace when the child is configured for an isolated workspace", async () => {
+    const { input, project } = await fixture();
+    const [parent] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Parent task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const parentWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: parent.id,
+      name: "Parent workspace A",
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      cwd: home,
+      providerRef: home,
+    });
+    if (!parentWorkspace) throw new Error("Parent workspace fixture was not created");
+    input.task.predecessorExecutionWorkspaceId = parentWorkspace.id;
+    input.policy.requestedExecutionWorkspaceMode = "isolated_workspace";
+    input.policy.issueExecutionWorkspaceSettings = { mode: "isolated_workspace" };
+
+    const result = await selectHeartbeatEnvironment(db, input);
+
+    expect(result.existingExecutionWorkspace).toBeNull();
+    expect(result.reusableExistingExecutionWorkspace).toBeNull();
+    expect(result.requestedShouldReuseExisting).toBe(false);
+  });
+
+  it("accepts an existing task-owned child workspace on subsequent runs even when it differs from the parent workspace", async () => {
+    const { input, project, workspace } = await fixture();
+    const [parent] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Parent task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const parentWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: parent.id,
+      name: "Parent workspace A",
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      cwd: home,
+      providerRef: home,
+    });
+    if (!parentWorkspace) throw new Error("Parent workspace fixture was not created");
+    const childWorkspace = await workspace();
+    input.task.issueRef!.executionWorkspaceId = childWorkspace.id;
+    input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    input.task.predecessorExecutionWorkspaceId = parentWorkspace.id;
+
+    const result = await selectHeartbeatEnvironment(db, input);
+
+    expect(result.existingExecutionWorkspace?.id).toBe(childWorkspace.id);
+    expect(result.reusableExistingExecutionWorkspace?.id).toBe(childWorkspace.id);
+    expect(result.requestedShouldReuseExisting).toBe(true);
+  });
+
+  it("accepts an explicitly selected child workspace even when it differs from the parent workspace", async () => {
+    const { input, project } = await fixture();
+    const [parent] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Parent task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const [other] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Other task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const parentWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: parent.id,
+      name: "Parent workspace A",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      cwd: home,
+    });
+    const otherWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: other.id,
+      name: "Explicitly chosen workspace C",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      cwd: home,
+    });
+    if (!parentWorkspace || !otherWorkspace) throw new Error("Workspace fixture was not created");
+    input.task.issueRef!.executionWorkspaceId = otherWorkspace.id;
+    input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    input.task.taskWorkspaceIntent = {
+      version: 1,
+      source: "explicit",
+      selection: { kind: "existing", workspaceId: otherWorkspace.id },
+    };
+    input.task.predecessorExecutionWorkspaceId = parentWorkspace.id;
+
+    const result = await selectHeartbeatEnvironment(db, input);
+
+    expect(result.reusableExistingExecutionWorkspace?.id).toBe(otherWorkspace.id);
+  });
+
+  it("still rejects an unrequested third-party workspace mismatch when it belongs to neither the child nor its parent", async () => {
+    const { input, project } = await fixture();
+    const [parent] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Parent task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const [other] = await db.insert(issues).values({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      title: "Other task",
+      assigneeAgentId: input.agent.id,
+    }).returning();
+    const parentWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: parent.id,
+      name: "Parent workspace A",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      cwd: home,
+    });
+    const otherWorkspace = await executionWorkspaceService(db).create({
+      companyId: input.agent.companyId,
+      projectId: project.id,
+      sourceIssueId: other.id,
+      name: "Unrelated workspace C",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      cwd: home,
+    });
+    if (!parentWorkspace || !otherWorkspace) throw new Error("Workspace fixture was not created");
+    input.task.issueRef!.executionWorkspaceId = otherWorkspace.id;
+    input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    input.task.predecessorExecutionWorkspaceId = parentWorkspace.id;
+
+    await expect(selectHeartbeatEnvironment(db, input)).rejects.toMatchObject({
+      resultJson: {
+        configurationIncomplete: {
+          reason: "predecessor_workspace_mismatch",
+          executionWorkspaceId: otherWorkspace.id,
+          predecessorExecutionWorkspaceId: parentWorkspace.id,
+        },
+      },
+    });
+  });
+});
+
+describe("predecessor workspace inheritance and mismatch policy", () => {
+  it("scopes predecessor execution workspace inheritance to the same project", () => {
+    expect(resolvePredecessorExecutionWorkspaceId({
+      issueProjectId: "proj-a",
+      predecessorProjectId: "proj-a",
+      predecessorExecutionWorkspaceId: "ws-a",
+    })).toBe("ws-a");
+
+    expect(resolvePredecessorExecutionWorkspaceId({
+      issueProjectId: null,
+      predecessorProjectId: "proj-a",
+      predecessorExecutionWorkspaceId: "ws-a",
+    })).toBe("ws-a");
+
+    expect(resolvePredecessorExecutionWorkspaceId({
+      issueProjectId: "proj-b",
+      predecessorProjectId: "proj-a",
+      predecessorExecutionWorkspaceId: "ws-a",
+    })).toBeNull();
+  });
+
+  it("allows deferred inheritance only when the child has no explicit workspace or isolated mode override", () => {
+    expect(canInheritPredecessorExecutionWorkspace({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      requestedExecutionWorkspaceId: null,
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: null,
+      issueExecutionWorkspacePreference: null,
+      issueExecutionWorkspaceSettings: null,
+    })).toBe(true);
+
+    // strategy_only / isolated_workspace children keep their own isolated workspace
+    expect(canInheritPredecessorExecutionWorkspace({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      requestedExecutionWorkspaceId: null,
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: null,
+      issueExecutionWorkspacePreference: null,
+      issueExecutionWorkspaceSettings: { mode: "isolated_workspace" },
+    })).toBe(false);
+
+    // Explicit typed selection opts out of deferred inheritance
+    expect(canInheritPredecessorExecutionWorkspace({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      requestedExecutionWorkspaceId: null,
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: { version: 1, source: "explicit", selection: { kind: "task_directory" } },
+      issueExecutionWorkspacePreference: null,
+      issueExecutionWorkspaceSettings: null,
+    })).toBe(false);
+
+    // Explicit non-inherit preference opts out of deferred inheritance
+    expect(canInheritPredecessorExecutionWorkspace({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      requestedExecutionWorkspaceId: null,
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: null,
+      issueExecutionWorkspacePreference: "isolated_workspace",
+      issueExecutionWorkspaceSettings: null,
+    })).toBe(false);
+  });
+
+  it("validates that an inherited predecessor workspace is active, non-empty, and matches project/source", () => {
+    const baseWorkspace = {
+      id: "ws-a",
+      companyId: "co-1",
+      projectId: "proj-a",
+      projectWorkspaceId: "pw-1",
+      sourceIssueId: "parent-1",
+      mode: "shared_workspace" as const,
+      strategyType: "project_primary" as const,
+      name: "Workspace A",
+      status: "active" as const,
+      cwd: "/tmp/ws-a",
+      repoUrl: null,
+      baseRef: null,
+      branchName: null,
+      providerType: "local_fs" as const,
+      providerRef: null,
+      derivedFromExecutionWorkspaceId: null,
+      lastUsedAt: new Date(),
+      openedAt: new Date(),
+      closedAt: null,
+      cleanupEligibleAt: null,
+      cleanupReason: null,
+      config: null,
+      metadata: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    expect(isReusableInheritedPredecessorWorkspace({
+      workspace: baseWorkspace,
+      issueProjectId: "proj-a",
+      issueProjectWorkspaceId: "pw-1",
+    })).toBe(true);
+
+    expect(isReusableInheritedPredecessorWorkspace({
+      workspace: { ...baseWorkspace, status: "archived" },
+      issueProjectId: "proj-a",
+      issueProjectWorkspaceId: "pw-1",
+    })).toBe(false);
+
+    expect(isReusableInheritedPredecessorWorkspace({
+      workspace: { ...baseWorkspace, cwd: null, repoUrl: null, providerRef: null },
+      issueProjectId: "proj-a",
+      issueProjectWorkspaceId: "pw-1",
+    })).toBe(false);
+
+    expect(isReusableInheritedPredecessorWorkspace({
+      workspace: baseWorkspace,
+      issueProjectId: "proj-b",
+      issueProjectWorkspaceId: null,
+    })).toBe(false);
+
+    expect(isReusableInheritedPredecessorWorkspace({
+      workspace: baseWorkspace,
+      issueProjectId: "proj-a",
+      issueProjectWorkspaceId: "pw-2",
+    })).toBe(false);
+  });
+
+  it("allows task-owned, explicit, and native-recovery workspaces while rejecting unrequested third-party mismatches", () => {
+    // Task-owned workspace (e.g. strategy_only or previously auto-created Workspace B) is accepted
+    expect(shouldRejectPredecessorWorkspaceMismatch({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      issueId: "child-1",
+      existingExecutionWorkspace: { id: "ws-b", sourceIssueId: "child-1" },
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: null,
+    })).toBe(false);
+
+    // Explicit workspace selection is accepted
+    expect(shouldRejectPredecessorWorkspaceMismatch({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      issueId: "child-1",
+      existingExecutionWorkspace: { id: "ws-c", sourceIssueId: "other-1" },
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: "ws-c" } },
+    })).toBe(false);
+
+    // Native recovery envelope is accepted
+    expect(shouldRejectPredecessorWorkspaceMismatch({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: true,
+      issueId: "child-1",
+      existingExecutionWorkspace: { id: "ws-c", sourceIssueId: "other-1" },
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: null,
+    })).toBe(false);
+
+    // Unrequested third-party workspace mismatch is still rejected
+    expect(shouldRejectPredecessorWorkspaceMismatch({
+      isDotRun: false,
+      hasPersistedNativeExecutionInput: false,
+      issueId: "child-1",
+      existingExecutionWorkspace: { id: "ws-c", sourceIssueId: "other-1" },
+      predecessorExecutionWorkspaceId: "ws-a",
+      taskWorkspaceIntent: null,
+    })).toBe(true);
   });
 });

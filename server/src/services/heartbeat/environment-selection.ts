@@ -40,7 +40,7 @@ export interface HeartbeatEnvironmentSelectionInput {
   agent: Pick<typeof agents.$inferSelect,
     "id" | "companyId" | "adapterType" | "adapterConfig" | "defaultEnvironmentId">;
   task: {
-    issueRef: Pick<Issue, "id" | "projectWorkspaceId" | "executionWorkspaceId" | "executionWorkspacePreference"> | null;
+    issueRef: Pick<Issue, "id" | "projectId" | "projectWorkspaceId" | "executionWorkspaceId" | "executionWorkspacePreference"> | null;
     issueContext: Pick<Issue, "assigneeAgentId" | "executionWorkspaceSettings"> | null;
     issueId: string | null;
     context: Record<string, unknown>;
@@ -79,6 +79,87 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+export function resolvePredecessorExecutionWorkspaceId(input: {
+  issueProjectId: string | null | undefined;
+  predecessorProjectId: string | null | undefined;
+  predecessorExecutionWorkspaceId: string | null | undefined;
+}): string | null {
+  const workspaceId = readNonEmptyString(input.predecessorExecutionWorkspaceId);
+  if (!workspaceId) return null;
+  if (
+    input.issueProjectId != null &&
+    input.predecessorProjectId !== input.issueProjectId
+  ) {
+    return null;
+  }
+  return workspaceId;
+}
+
+export function canInheritPredecessorExecutionWorkspace(input: {
+  isDotRun: boolean;
+  hasPersistedNativeExecutionInput: boolean;
+  requestedExecutionWorkspaceId: string | null;
+  predecessorExecutionWorkspaceId: string | null | undefined;
+  taskWorkspaceIntent: Issue["workspaceSelection"] | null | undefined;
+  issueExecutionWorkspacePreference: string | null | undefined;
+  issueExecutionWorkspaceSettings: IssueExecutionWorkspaceSettings | null | undefined;
+}): boolean {
+  if (input.isDotRun || input.hasPersistedNativeExecutionInput) return false;
+  if (input.requestedExecutionWorkspaceId) return false;
+  if (!readNonEmptyString(input.predecessorExecutionWorkspaceId)) return false;
+  if (input.taskWorkspaceIntent) return false;
+  const preference = readNonEmptyString(input.issueExecutionWorkspacePreference);
+  if (preference && preference !== "inherit" && preference !== "reuse_existing") {
+    return false;
+  }
+  const settingsMode = input.issueExecutionWorkspaceSettings?.mode ?? null;
+  if (settingsMode === "isolated_workspace" || settingsMode === "operator_branch") {
+    return false;
+  }
+  return true;
+}
+
+export function isReusableInheritedPredecessorWorkspace(input: {
+  workspace: Pick<ExecutionWorkspace, "status" | "cwd" | "repoUrl" | "providerRef" | "projectId" | "projectWorkspaceId"> | null;
+  issueProjectId: string | null | undefined;
+  issueProjectWorkspaceId: string | null | undefined;
+}): boolean {
+  const workspace = input.workspace;
+  if (!workspace) return false;
+  if (workspace.status === "archived") return false;
+  if (!workspace.cwd && !workspace.repoUrl && !workspace.providerRef) return false;
+  if (input.issueProjectId != null && workspace.projectId !== input.issueProjectId) {
+    return false;
+  }
+  if (
+    input.issueProjectWorkspaceId &&
+    workspace.projectWorkspaceId &&
+    workspace.projectWorkspaceId !== input.issueProjectWorkspaceId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function shouldRejectPredecessorWorkspaceMismatch(input: {
+  isDotRun: boolean;
+  hasPersistedNativeExecutionInput: boolean;
+  issueId: string | null;
+  existingExecutionWorkspace: Pick<ExecutionWorkspace, "id" | "sourceIssueId"> | null;
+  predecessorExecutionWorkspaceId: string | null | undefined;
+  taskWorkspaceIntent: Issue["workspaceSelection"] | null | undefined;
+}): boolean {
+  if (input.isDotRun || input.hasPersistedNativeExecutionInput) return false;
+  const predecessorId = readNonEmptyString(input.predecessorExecutionWorkspaceId);
+  if (!input.existingExecutionWorkspace || !predecessorId) return false;
+  if (input.existingExecutionWorkspace.id === predecessorId) return false;
+  if (input.taskWorkspaceIntent?.source === "explicit") return false;
+  if (input.issueId && input.existingExecutionWorkspace.sourceIssueId === input.issueId) {
+    return false;
+  }
+  return true;
+}
+
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
   const { run, agent } = input;
   const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace, hasSelectedWorkspaceSource, taskWorkspaceIntent, responsibleUserId } = input.task;
@@ -110,12 +191,40 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   const isDotRun = heartbeatExternalProvider({ run, agent }) !== null;
   const persistedNativeExecutionWorkspaceId =
     persistedNativeExecutionInput?.binding.executionWorkspaceId ?? null;
-  const requestedExecutionWorkspaceId = isDotRun ? null :
+  let requestedExecutionWorkspaceId = isDotRun ? null :
     persistedNativeExecutionWorkspaceId ??
     readNonEmptyString(issueRef?.executionWorkspaceId);
-  const existingExecutionWorkspace = requestedExecutionWorkspaceId
+  let existingExecutionWorkspace = requestedExecutionWorkspaceId
     ? await executionWorkspacesSvc.getStoredById(agent.companyId, requestedExecutionWorkspaceId)
     : null;
+  let inheritedPredecessorExecutionWorkspace = false;
+  if (
+    canInheritPredecessorExecutionWorkspace({
+      isDotRun,
+      hasPersistedNativeExecutionInput: Boolean(persistedNativeExecutionInput),
+      requestedExecutionWorkspaceId,
+      predecessorExecutionWorkspaceId: input.task.predecessorExecutionWorkspaceId,
+      taskWorkspaceIntent,
+      issueExecutionWorkspacePreference: issueRef?.executionWorkspacePreference,
+      issueExecutionWorkspaceSettings,
+    })
+  ) {
+    const candidate = await executionWorkspacesSvc.getStoredById(
+      agent.companyId,
+      input.task.predecessorExecutionWorkspaceId!,
+    );
+    if (
+      isReusableInheritedPredecessorWorkspace({
+        workspace: candidate,
+        issueProjectId: executionProjectId ?? issueRef?.projectId ?? null,
+        issueProjectWorkspaceId: issueRef?.projectWorkspaceId ?? null,
+      })
+    ) {
+      requestedExecutionWorkspaceId = candidate!.id;
+      existingExecutionWorkspace = candidate;
+      inheritedPredecessorExecutionWorkspace = true;
+    }
+  }
   const nativeRecoveryExecutionWorkspaceId =
     resolveNativeRecoveryExecutionWorkspaceBinding({
       bindingId: persistedNativeExecutionWorkspaceId,
@@ -124,7 +233,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   const workspaceReuseRequest =
     resolveExecutionWorkspaceReuseRequestForIssue({
       issueExecutionWorkspaceId: requestedExecutionWorkspaceId,
-      issueExecutionWorkspacePreference: isDotRun ? null : nativeRecoveryExecutionWorkspaceId
+      issueExecutionWorkspacePreference: isDotRun ? null : (nativeRecoveryExecutionWorkspaceId || inheritedPredecessorExecutionWorkspace)
         ? "reuse_existing"
         : (issueRef?.executionWorkspacePreference ?? null),
       existingExecutionWorkspaceStatus:
@@ -150,10 +259,19 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       { configurationIncomplete: { reason: "execution_workspace_empty", issueId, executionWorkspaceId: existingExecutionWorkspace.id } },
     );
   }
-  if (!isDotRun && existingExecutionWorkspace && input.task.predecessorExecutionWorkspaceId && existingExecutionWorkspace.id !== input.task.predecessorExecutionWorkspaceId) {
+  if (
+    shouldRejectPredecessorWorkspaceMismatch({
+      isDotRun,
+      hasPersistedNativeExecutionInput: Boolean(persistedNativeExecutionInput),
+      issueId,
+      existingExecutionWorkspace,
+      predecessorExecutionWorkspaceId: input.task.predecessorExecutionWorkspaceId,
+      taskWorkspaceIntent,
+    })
+  ) {
     throw new ConfigurationIncompleteFailure(
-      `Task ${issueId ?? "unknown"} cannot start: its predecessor uses Workspace ${input.task.predecessorExecutionWorkspaceId}, but this task selected Workspace ${existingExecutionWorkspace.id}. Apply the predecessor's Workspace to this task, or explicitly reassign both tasks to the same Workspace.`,
-      { configurationIncomplete: { reason: "predecessor_workspace_mismatch", issueId, executionWorkspaceId: existingExecutionWorkspace.id, predecessorExecutionWorkspaceId: input.task.predecessorExecutionWorkspaceId } },
+      `Task ${issueId ?? "unknown"} cannot start: its predecessor uses Workspace ${input.task.predecessorExecutionWorkspaceId}, but this task selected Workspace ${existingExecutionWorkspace!.id}. Apply the predecessor's Workspace to this task, or explicitly reassign both tasks to the same Workspace.`,
+      { configurationIncomplete: { reason: "predecessor_workspace_mismatch", issueId, executionWorkspaceId: existingExecutionWorkspace!.id, predecessorExecutionWorkspaceId: input.task.predecessorExecutionWorkspaceId } },
     );
   }
   const workspaceAuthorizationActor = { type: "agent" as const, agentId: agent.id, companyId: agent.companyId,

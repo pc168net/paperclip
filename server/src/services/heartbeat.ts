@@ -7,7 +7,7 @@ import { bindHeartbeatRunnerHomeMode, prepareHeartbeatExecutionConfiguration } f
 import { createHeartbeatRunOutput } from "./heartbeat/run-output.js";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
+import { resolvePredecessorExecutionWorkspaceId, selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
 import { prepareHeartbeatWorkspace } from "./heartbeat/workspace-preparation.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -2266,11 +2266,16 @@ export function heartbeatService(
         experimentalInstanceSettings.enableIsolatedWorkspacesByDefault;
       const [taskWorkspaceIntentRow] = issueId ? await db.select({ intent: issues.workspaceSelection, pendingSelection: issues.workspacePendingSelection, parentId: issues.parentId }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
-      const predecessorWorkspace = taskWorkspaceIntentRow?.parentId
-        ? await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+      const predecessorIssue = taskWorkspaceIntentRow?.parentId
+        ? await db.select({ executionWorkspaceId: issues.executionWorkspaceId, projectId: issues.projectId }).from(issues)
           .where(and(eq(issues.id, taskWorkspaceIntentRow.parentId), eq(issues.companyId, agent.companyId)))
-          .then((rows) => rows[0]?.executionWorkspaceId ?? null)
+          .then((rows) => rows[0] ?? null)
         : null;
+      const predecessorWorkspace = resolvePredecessorExecutionWorkspaceId({
+        issueProjectId: issueContext?.projectId,
+        predecessorProjectId: predecessorIssue?.projectId,
+        predecessorExecutionWorkspaceId: predecessorIssue?.executionWorkspaceId,
+      });
       const runtimeWorkspaceSelectionEnabled = taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled, hasTypedSelection: Boolean(taskWorkspaceIntentRow?.intent), hasBinding: Boolean(issueContext?.executionWorkspaceId) });
       const parsedIssueExecutionWorkspaceSettings =
         parseIssueExecutionWorkspaceSettings(
