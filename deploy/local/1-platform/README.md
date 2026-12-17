@@ -4,11 +4,11 @@
 
 - Paperclip 伺服器與 UI
 - LLM Wiki 外掛：`packages/plugins/plugin-llm-wiki`
-- 原生 LLM Wiki skill：`packages/plugins/plugin-llm-wiki/skills/`（wiki-maintainer、wiki-ingest、wiki-query、wiki-lint、index-refresh、paperclip-distill），由 2-org 套用時同步到組織
+- 原生 LLM Wiki skill：`packages/plugins/plugin-llm-wiki/skills/`（wiki-maintainer、wiki-ingest、wiki-query、wiki-lint、index-refresh、paperclip-distill），由組織設定套用時同步到組織
 - Paperclip 內建 skill：repo 的 `skills/`，建立組織時自動安裝
 - 文件轉檔工具（`Containerfile.document-tools`）：pandoc、markitdown、pdfplumber 等，讓 wiki 能匯入 PDF／Word／Excel／PowerPoint，映像檔約多 600 MB
 
-修改上面任何一項（包含 skill 內容），都要重建映像檔、重啟容器，再執行一次 `2-org/apply-org.py`。
+修改上面任何一項（包含 skill 內容），都要重建映像檔、重啟容器，再重新套用組織設定。
 
 ## 建置
 
