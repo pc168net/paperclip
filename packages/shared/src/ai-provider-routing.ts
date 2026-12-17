@@ -1,5 +1,48 @@
 import { z } from "zod";
 
+const LOOPBACK_HOSTNAMES = ["localhost", "127.0.0.1", "[::1]"];
+
+/**
+ * Internal gateways that only speak plain HTTP (for example an intranet
+ * LiteLLM proxy) can be allowed by hostname or `host:port`. The server reads
+ * PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS (comma-separated) at startup; the
+ * UI receives the same list from the AI connections API and applies it with
+ * setAiGatewayInsecureHttpHosts so client-side validation matches the server.
+ */
+export function parseAiGatewayInsecureHttpHosts(
+  raw: string | readonly string[] | null | undefined,
+): ReadonlySet<string> {
+  const entries = typeof raw === "string" ? raw.split(",") : raw ?? [];
+  return new Set(entries.map((entry) => entry.trim().toLowerCase()).filter(Boolean));
+}
+
+let insecureHttpGatewayHosts = parseAiGatewayInsecureHttpHosts(
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS,
+);
+
+export function setAiGatewayInsecureHttpHosts(hosts: string | readonly string[] | null | undefined): void {
+  insecureHttpGatewayHosts = parseAiGatewayInsecureHttpHosts(hosts);
+}
+
+export function getAiGatewayInsecureHttpHosts(): string[] {
+  return [...insecureHttpGatewayHosts];
+}
+
+export function isLoopbackAiEndpoint(url: URL): boolean {
+  return LOOPBACK_HOSTNAMES.includes(url.hostname);
+}
+
+/** True when a gateway URL may use plain HTTP: loopback, or an allowlisted internal host. */
+export function isAiGatewayHttpAllowed(url: URL): boolean {
+  if (url.protocol !== "http:") return false;
+  if (isLoopbackAiEndpoint(url)) return true;
+  return (
+    insecureHttpGatewayHosts.has(url.hostname.toLowerCase())
+    || insecureHttpGatewayHosts.has(url.host.toLowerCase())
+  );
+}
+
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
@@ -54,22 +97,20 @@ export const aiProviderRoutingSchema = z
     if (route.kind === "gateway" || route.kind === "local") {
       try {
         const url = new URL(route.baseUrl ?? "");
-        const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(
-          url.hostname,
-        );
+        const loopback = isLoopbackAiEndpoint(url);
         if (
           url.username ||
           url.password ||
           url.search ||
           url.hash ||
-          (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
+          (url.protocol !== "https:" && !isAiGatewayHttpAllowed(url))
         )
           throw new Error();
         if (route.kind === "local" && !loopback)
           invalid("A local endpoint must use localhost or a loopback address.");
       } catch {
         invalid(
-          "Enter an HTTPS base URL without credentials, query parameters, or a fragment. Local endpoints may use HTTP.",
+          "Enter an HTTPS base URL without credentials, query parameters, or a fragment. Local endpoints and hosts listed in PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS may use HTTP.",
         );
       }
     }

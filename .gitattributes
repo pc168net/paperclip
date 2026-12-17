@@ -1,1 +1,7 @@
+# Force LF in the working tree on every OS: the image build hashes protocol
+# files byte-for-byte and shell scripts run inside Linux containers.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
 patches/*.patch whitespace=-space-before-tab

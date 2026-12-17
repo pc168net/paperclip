@@ -145,6 +145,14 @@ ENV NODE_OPTIONS=--max-old-space-size=4096
 RUN pnpm --filter @paperclipai/server build
 RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" && exit 1)
 RUN rm -rf packages/paperclip-runner/runner/target
+# Pre-build the LLM Wiki bundled plugin so Plugin Manager can install it
+# without a runtime `pnpm build` (which fails on air-gapped hosts; see
+# doc/OFFLINE-PLUGIN-MANAGEMENT-GUIDE.md FAQ Q1). Placed after the server
+# build so it adds one layer without invalidating the heavier ones above.
+RUN pnpm --filter @paperclipai/plugin-llm-wiki build \
+  && test -f packages/plugins/plugin-llm-wiki/dist/manifest.js \
+  && test -f packages/plugins/plugin-llm-wiki/dist/worker.js \
+  && test -d packages/plugins/plugin-llm-wiki/dist/ui
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -154,8 +162,13 @@ RUN rm -rf packages/paperclip-runner/runner/target
 FROM build AS runner-provider-pack
 # Unstamped local builds remain usable, but cannot qualify a remote pack.
 # Never invent a source revision to make an unqualified pack look verified.
+# Local-only images (no remote sandbox execution) can opt out with
+# --build-arg PAPERCLIP_SKIP_PROVIDER_PACK=1 while keeping the build stamp.
+ARG PAPERCLIP_SKIP_PROVIDER_PACK=""
 RUN mkdir -p /provider-pack \
-  && if [ -n "${PAPERCLIP_BUILD_COMMIT}" ]; then \
+  && if [ -n "${PAPERCLIP_SKIP_PROVIDER_PACK}" ]; then \
+    echo "Skipping remote provider pack: PAPERCLIP_SKIP_PROVIDER_PACK is set (local-only image)"; \
+  elif [ -n "${PAPERCLIP_BUILD_COMMIT}" ]; then \
     PAPERCLIP_RUNNER_SOURCE_REVISION="${PAPERCLIP_BUILD_COMMIT}" node packages/paperclip-runner/scripts/build-provider-pack.mjs /provider-pack; \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \

@@ -4,6 +4,7 @@ import { Network, Monitor } from "lucide-react";
 import {
   aiProviderRoutingSchema,
   createAiConnectionSchema,
+  setAiGatewayInsecureHttpHosts,
   type AiProvider,
   type AiProviderRouting,
   type AiConnectionBinding,
@@ -154,6 +155,11 @@ export function AiProviderSetup({
     queryFn: () => aiConnectionsApi.list(companyId, agentId),
   });
   const canManageConnections = accounts.data?.canManageConnections ?? false;
+  // Mirror the server's plain-HTTP gateway allowlist so client-side routing
+  // validation accepts the same internal endpoints the server does.
+  useEffect(() => {
+    if (accounts.data) setAiGatewayInsecureHttpHosts(accounts.data.insecureHttpGatewayHosts ?? []);
+  }, [accounts.data]);
   const ownership = reconnect?.ownership ?? ownershipChoice ?? (!agentId && canManageConnections ? "shared" : "personal");
   const allAgents = allAgentsChoice ?? (!agentId && canManageConnections);
   const agents = useQuery({

@@ -1,0 +1,12 @@
+# Tools behind the Anthropic pdf/docx/xlsx/pptx skills (read paths only), so the
+# LLM Wiki Maintainer can turn uploaded PDF/Office files into Markdown sources.
+# LibreOffice is left out on purpose: it is only needed for writing/converting
+# documents and legacy .doc/.ppt/.xls files, and adds several hundred MB.
+ARG BASE_IMAGE=localhost/paperclip:local
+FROM ${BASE_IMAGE}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends pandoc poppler-utils qpdf python3-pip \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip3 install --break-system-packages --no-cache-dir \
+      pdfplumber pypdf "markitdown[pdf,docx,pptx,xlsx]" pandas openpyxl python-pptx defusedxml lxml Pillow \
+ && pandoc --version | head -1 && python3 -c "import pdfplumber, pypdf, markitdown, pandas, openpyxl, pptx; print('document tools ok')"

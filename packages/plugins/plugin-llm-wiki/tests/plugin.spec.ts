@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -31,6 +32,7 @@ import {
 import { SettingsPage, SidebarLink, WikiPage, WikiRouteSidebar } from "../src/ui/index.js";
 import plugin from "../src/worker.js";
 import { OPERATION_ORIGIN_KIND, type WikiSkillResource } from "../src/wiki.js";
+import { documentSourceFormat, documentSourcePlaceholder, legacyDocumentReplacement } from "../src/wiki/document-sources.js";
 
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_COMPANY_ID = "99999999-9999-4999-8999-999999999999";
@@ -1782,6 +1784,84 @@ Duplicate headings receive stable suffixes.
     ]));
   });
 
+  it("reindexes pages edited on disk with frontmatter titles and Obsidian links", async () => {
+    const harness = createTestHarness({ manifest });
+    const modifiedAt = new Date().toISOString();
+    const files: Record<string, string> = {
+      "wiki/concepts/litellm-gateway.md": "---\ntitle: \"LiteLLM 閘道\"\ntype: concept\n---\n\n## 定義\n\n見 [[wiki/entities/chuangxinke]] 與 [[wiki/entities/paperclip|Paperclip]]。\n",
+      "wiki/entities/chuangxinke.md": "---\ntitle: 創新科\n---\n\n不變的頁面。\n",
+      "wiki/notes.txt": "not a page",
+    };
+    harness.ctx.localFolders.list = async (_companyId, folderKey, options) => ({
+      folderKey,
+      relativePath: options?.relativePath ?? null,
+      truncated: false,
+      entries: Object.keys(files).map((path) => ({ path, name: path.split("/").pop()!, kind: "file" as const, size: files[path].length, modifiedAt })),
+    });
+    harness.ctx.localFolders.readText = async (_companyId, _folderKey, relativePath) => files[relativePath];
+    const unchangedHash = createHash("sha256").update(files["wiki/entities/chuangxinke.md"], "utf8").digest("hex");
+    harness.ctx.db.query = async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      harness.dbQueries.push({ sql, params });
+      return (sql.includes("SELECT path, content_hash, source_refs")
+        ? [{ path: "wiki/entities/chuangxinke.md", content_hash: unchangedHash, source_refs: [] }]
+        : []) as T[];
+    };
+    await plugin.definition.setup(harness.ctx);
+
+    const result = await harness.performAction<{ scannedCount: number; updatedPaths: string[] }>("reindex-pages", { companyId: COMPANY_ID });
+
+    expect(result).toEqual(expect.objectContaining({ scannedCount: 2, updatedPaths: ["wiki/concepts/litellm-gateway.md"] }));
+    const pageUpserts = harness.dbExecutes.filter((execute) => execute.sql.includes("wiki_pages") && !execute.sql.includes("wiki_page_revisions"));
+    expect(pageUpserts).toHaveLength(1);
+    expect(pageUpserts[0].params).toEqual(expect.arrayContaining([
+      "wiki/concepts/litellm-gateway.md",
+      "LiteLLM 閘道",
+      "concepts",
+      JSON.stringify(["wiki/entities/chuangxinke.md", "wiki/entities/paperclip.md"]),
+    ]));
+    expect(harness.dbExecutes.filter((execute) => execute.sql.includes("wiki_page_revisions"))).toHaveLength(1);
+  });
+
+  it("settles operation issues when the agent run ends without a disposition", async () => {
+    const harness = createTestHarness({ manifest });
+    const operationIssue = (id: string, operationId: string, status: Issue["status"]) => paperclipIssue({
+      id,
+      status,
+      originKind: `${OPERATION_ORIGIN_KIND}:ingest`,
+      originId: `wiki:default:operation:${operationId}`,
+    });
+    const finished = operationIssue("77777777-7777-4777-8777-777777777781", "op-finished", "in_progress");
+    const failed = operationIssue("77777777-7777-4777-8777-777777777782", "op-failed", "in_progress");
+    const inReview = operationIssue("77777777-7777-4777-8777-777777777783", "op-review", "in_review");
+    const visible = paperclipIssue({ id: "77777777-7777-4777-8777-777777777784", status: "in_progress" });
+    harness.seed({ issues: [finished, failed, inReview, visible] });
+    await plugin.definition.setup(harness.ctx);
+
+    const runEvent = (eventType: "agent.run.finished" | "agent.run.failed", issueId: string, extra: Record<string, unknown> = {}) =>
+      harness.emit(eventType, { runId: `run-${issueId}`, issueId, ...extra }, {
+        companyId: COMPANY_ID,
+        entityId: `run-${issueId}`,
+        entityType: "heartbeat_run",
+      });
+    await runEvent("agent.run.finished", finished.id);
+    await runEvent("agent.run.failed", failed.id, { error: "adapter exited 1" });
+    await runEvent("agent.run.finished", inReview.id);
+    await runEvent("agent.run.finished", visible.id);
+
+    expect((await harness.ctx.issues.get(finished.id, COMPANY_ID))?.status).toBe("done");
+    expect((await harness.ctx.issues.get(failed.id, COMPANY_ID))?.status).toBe("blocked");
+    expect((await harness.ctx.issues.get(inReview.id, COMPANY_ID))?.status).toBe("in_review");
+    expect((await harness.ctx.issues.get(visible.id, COMPANY_ID))?.status).toBe("in_progress");
+    const failedComments = await harness.ctx.issues.listComments(failed.id, COMPANY_ID);
+    expect(failedComments.map((comment) => comment.body)).toEqual(["LLM Wiki operation failed: adapter exited 1"]);
+
+    const operationUpdates = harness.dbExecutes.filter((execute) => execute.sql.includes("wiki_operations"));
+    expect(operationUpdates.map((execute) => execute.params?.slice(0, 3))).toEqual([
+      [COMPANY_ID, "op-finished", "done"],
+      [COMPANY_ID, "op-failed", "failed"],
+    ]);
+  });
+
   it("routes Paperclip issue, comment, and document event cursors only to the default space", async () => {
     const harness = createTestHarness({ manifest });
     const issue = paperclipIssue({ projectId: "77777777-7777-4777-8777-777777777777" });
@@ -3354,6 +3434,52 @@ Duplicate headings receive stable suffixes.
     ]));
   });
 
+  it("asks the Wiki Maintainer to convert attached PDF/Office originals before ingesting", async () => {
+    const harness = createTestHarness({ manifest });
+    harness.seed({ agents: [wikiMaintainerAgent()] });
+    const writes = captureWikiWrites(harness);
+    await plugin.definition.setup(harness.ctx);
+
+    const placeholder = documentSourcePlaceholder({ fileName: "季報.docx", fileSize: 20480, format: "docx" });
+    const result = await harness.performAction<{ operation: { issue: { description: string | null } } }>("ingest-source", {
+      companyId: COMPANY_ID,
+      wikiId: "engineering",
+      sourceType: "file",
+      title: "季報.docx",
+      contents: placeholder,
+      rawPath: "raw/q3-report.md",
+      metadata: { fileName: "季報.docx", fileSize: 20480, documentFormat: "docx" },
+    });
+
+    expect(writes).toEqual([expect.objectContaining({ path: "raw/q3-report.md", contents: placeholder })]);
+    const description = result.operation.issue.description ?? "";
+    expect(description).toContain("raw/q3-report.md only holds a placeholder");
+    expect(description).toContain('originalFilename is "季報.docx"');
+    expect(description).toContain("$PAPERCLIP_TASK_ID/attachments");
+    expect(description).toContain("pandoc --track-changes=accept -t gfm");
+
+    // Text files and unknown formats keep the plain ingest prompt.
+    const plain = await harness.performAction<{ operation: { issue: { description: string | null } } }>("ingest-source", {
+      companyId: COMPANY_ID,
+      wikiId: "engineering",
+      sourceType: "file",
+      title: "notes.md",
+      contents: "# notes",
+      metadata: { fileName: "notes.md", documentFormat: "exe" },
+    });
+    expect(plain.operation.issue.description ?? "").not.toContain("placeholder");
+  });
+
+  it("detects PDF/Office uploads and refuses legacy Office formats", () => {
+    expect(documentSourceFormat("報告.PDF")).toBe("pdf");
+    expect(documentSourceFormat("deck.pptx")).toBe("pptx");
+    expect(documentSourceFormat("notes.md")).toBeNull();
+    expect(legacyDocumentReplacement("old.doc")).toBe("docx");
+    expect(legacyDocumentReplacement("old.xls")).toBe("xlsx");
+    expect(legacyDocumentReplacement("new.docx")).toBeNull();
+    expect(documentSourcePlaceholder({ fileName: "a.pdf", fileSize: 3 * 1024 * 1024, format: "pdf" })).toContain("PDF 文件（3.0 MB）");
+  });
+
   it("rejects oversized source capture before raw writes or operation creation", async () => {
     const harness = createTestHarness({ manifest, config: { maxSourceBytes: 16 } });
     harness.seed({ agents: [wikiMaintainerAgent()] });
@@ -3611,28 +3737,51 @@ Duplicate headings receive stable suffixes.
       COMPANY_ID, result.operationId, "running", JSON.stringify([issuedRunId]),
     ]);
 
+    // acpx adapters stream JSON lines mixed with runtime banners; a JSON event can split across chunks.
     harness.simulateSessionEvent(result.sessionId, {
       runId: result.runId,
       seq: 1,
       eventType: "chunk",
       stream: "stdout",
-      message: "Keep wiki behavior in the plugin.",
+      message: [
+        "[paperclip] Using fallback workspace.",
+        '{"type":"acpx.tool_call","name":"cat AGENTS.md"}',
+        '{"type":"acpx.text_delta","text":"Keep wiki ","channel":"output"}',
+        '{"type":"acpx.text_de',
+      ].join("\n"),
       payload: null,
     });
     harness.simulateSessionEvent(result.sessionId, {
       runId: result.runId,
       seq: 2,
+      eventType: "chunk",
+      stream: "stdout",
+      message: 'lta","text":"behavior in the plugin.","channel":"output"}\n',
+      payload: null,
+    });
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId,
+      seq: 3,
+      eventType: "chunk",
+      stream: null,
+      message: "startup step: workspace.resolve (1ms)",
+      payload: null,
+    });
+    harness.simulateSessionEvent(result.sessionId, {
+      runId: result.runId,
+      seq: 4,
       eventType: "done",
       stream: "system",
-      message: "Run completed",
+      message: "Keep wiki behavior in the plugin worker (src/wiki/core.ts).",
       payload: null,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
 
+    const deltas = streamEvents.filter((event) => (event as { type?: string }).type === "query.delta");
+    expect(deltas.map((event) => (event as { text: string }).text).join("")).toBe("Keep wiki behavior in the plugin.");
     expect(streamEvents).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "query.started", operationId: result.operationId }),
-      expect.objectContaining({ type: "agent.event", message: "Keep wiki behavior in the plugin." }),
-      expect.objectContaining({ type: "query.done", answer: "Keep wiki behavior in the plugin." }),
+      expect.objectContaining({ type: "query.done", answer: "Keep wiki behavior in the plugin worker (src/wiki/core.ts)." }),
     ]));
     expect(harness.dbExecutes.some((execute) =>
       execute.sql.includes("wiki_query_sessions") && execute.params?.includes("completed"),

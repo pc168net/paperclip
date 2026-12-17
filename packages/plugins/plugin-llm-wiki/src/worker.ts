@@ -1,3 +1,4 @@
+import { documentExtractionInstructions, isDocumentSourceFormat } from "./wiki/document-sources.js";
 import {
   definePlugin,
   runWorker,
@@ -33,6 +34,9 @@ import {
   getOverview,
   listSpaces,
   handlePaperclipEventIngestion,
+  OPERATION_RUN_SETTLEMENT_EVENTS,
+  settleOperationIssueAfterRun,
+  reindexWikiPagesFromDisk,
   listWikiAgentOptions,
   listWikiProjectOptions,
   listOperations,
@@ -203,6 +207,22 @@ const plugin = definePlugin({
       });
     }
 
+    for (const eventName of OPERATION_RUN_SETTLEMENT_EVENTS) {
+      ctx.events.on(eventName, async (event) => {
+        const result = await settleOperationIssueAfterRun(ctx, event);
+        if (result.status !== "skipped") {
+          ctx.logger.info("LLM Wiki settled operation issue after agent run", {
+            eventType: event.eventType,
+            companyId: event.companyId,
+            operationId: result.operationId,
+            issueStatus: result.status === "settled" ? result.issueStatus : null,
+            reindexedPaths: result.reindexedPaths,
+            commit: result.commit,
+          });
+        }
+      });
+    }
+
     ctx.data.register("overview", async (params) => {
       const companyId = readCompanyIdFromParams(params);
       return getOverview(ctx, companyId);
@@ -213,6 +233,14 @@ const plugin = definePlugin({
       return companyId
         ? getOverview(ctx, companyId)
         : { status: "ok", checkedAt: new Date().toISOString(), message: "LLM Wiki worker is running" };
+    });
+
+    ctx.actions.register("reindex-pages", async (params) => {
+      return reindexWikiPagesFromDisk(ctx, {
+        companyId: readCompanyIdFromParams(params),
+        wikiId: stringField(params.wikiId),
+        spaceSlug: stringField(params.spaceSlug),
+      });
     });
 
     ctx.actions.register("bootstrap-root", async (params) => {
@@ -482,6 +510,8 @@ const plugin = definePlugin({
       const title = stringField(params.title) ?? sourceType.toUpperCase();
       const contents = typeof params.contents === "string" ? params.contents : "";
       const url = stringField(params.url);
+      const metadata = typeof params.metadata === "object" && params.metadata != null ? params.metadata as Record<string, unknown> : null;
+      const documentFormat = sourceType === "file" && isDocumentSourceFormat(metadata?.documentFormat) ? metadata.documentFormat : null;
       const captured = await captureWikiSource(ctx, {
         companyId,
         wikiId,
@@ -491,8 +521,9 @@ const plugin = definePlugin({
         url,
         contents,
         rawPath: stringField(params.rawPath),
-        metadata: typeof params.metadata === "object" && params.metadata != null ? params.metadata as Record<string, unknown> : null,
+        metadata,
       });
+      const rawFile = `raw/${captured.rawPath.replace(/^raw\//, "")}`;
       const op = await createOperationIssue(ctx, {
         companyId,
         wikiId,
@@ -500,8 +531,11 @@ const plugin = definePlugin({
         operationType: "ingest",
         title: `Ingest ${sourceType}: ${title}`,
         prompt: [
-          `Ingest a captured source from raw/${captured.rawPath.replace(/^raw\//, "")}.`,
+          `Ingest a captured source from ${rawFile}.`,
           url ? `Source URL: ${url}` : null,
+          ...(documentFormat
+            ? documentExtractionInstructions({ fileName: stringField(metadata?.fileName) ?? title, format: documentFormat, rawPath: rawFile })
+            : []),
           "Follow the installed wiki-ingest skill: read the raw file end to end, summarise into wiki/sources/<slug>.md, update related entity/concept/synthesis pages, refresh wiki/index.md, and append wiki/log.md.",
         ].filter(Boolean).join("\n"),
       });

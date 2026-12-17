@@ -210,6 +210,8 @@ export interface AiConnectionList {
   pools?: import("./ai-connection-router.js").AiConnectionPool[];
   canManageConnections: boolean;
   connections: AiManagedConnectionSummary[];
+  /** Hosts the server allows over plain HTTP (PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS). */
+  insecureHttpGatewayHosts?: string[];
 }
 export const createAiConnectionSchema = z
   .object({
