@@ -54,6 +54,63 @@ describe("verifyAiDeployment", () => {
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ model: "chat-model", messages: [{ role: "user", content: "ping" }], max_tokens: 1 });
   });
 
+  it("retries Chat probes with max_completion_tokens when a newer model rejects max_tokens with HTTP 400", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const request = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return calls.length === 1 ? new Response("Unsupported parameter: max_tokens", { status: 400 }) : new Response(null, { status: 200 });
+    }) as typeof fetch;
+
+    await expect(
+      verifyAiDeployment(
+        { ...routing, baseUrl: "https://twsoft-claw.openai.azure.com/openai/v1", auth: "api_key" },
+        "stored-secret",
+        { modelId: "gpt-5.6-sol", protocol: "chat" },
+        request,
+      ),
+    ).resolves.toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ model: "gpt-5.6-sol", messages: [{ role: "user", content: "ping" }], max_tokens: 1 });
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ model: "gpt-5.6-sol", messages: [{ role: "user", content: "ping" }], max_completion_tokens: 16 });
+  });
+
+  it("probes Anthropic Messages deployments on /v1/messages with bearer or x-api-key auth", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const request = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ id: "msg_1" }), { status: 200 });
+    }) as typeof fetch;
+
+    await expect(
+      verifyAiDeployment(
+        { kind: "gateway", protocol: "messages", auth: "bearer", baseUrl: "https://litellm.example/", models: [] },
+        "litellm-key",
+        { modelId: "gpt-5-via-litellm", protocol: "messages" },
+        request,
+      ),
+    ).resolves.toEqual({ ok: true });
+    expect(calls[0]?.url).toBe("https://litellm.example/v1/messages");
+    expect(new Headers(calls[0]?.init?.headers).get("authorization")).toBe("Bearer litellm-key");
+    expect(new Headers(calls[0]?.init?.headers).get("anthropic-version")).toBe("2023-06-01");
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      model: "gpt-5-via-litellm",
+      messages: [{ role: "user", content: "ping" }],
+      max_tokens: 1,
+    });
+
+    await expect(
+      verifyAiDeployment(
+        { kind: "gateway", protocol: "messages", auth: "api_key", baseUrl: "https://litellm.example/v1", models: [] },
+        "litellm-x-key",
+        { modelId: "gpt-5-via-litellm", protocol: "messages" },
+        request,
+      ),
+    ).resolves.toEqual({ ok: true });
+    expect(calls[1]?.url).toBe("https://litellm.example/v1/messages");
+    expect(new Headers(calls[1]?.init?.headers).get("x-api-key")).toBe("litellm-x-key");
+    expect(new Headers(calls[1]?.init?.headers).get("anthropic-version")).toBe("2023-06-01");
+  });
+
   it("retries Azure v1 probes with bearer API-key authentication", async () => {
     const calls: Array<{ init?: RequestInit }> = [];
     const request = (async (_url: string | URL | Request, init?: RequestInit) => {

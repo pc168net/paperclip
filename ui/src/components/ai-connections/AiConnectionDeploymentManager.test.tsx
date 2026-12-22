@@ -261,3 +261,41 @@ it("shows the filtered verification error for a stale deployment", async () => {
     await unmount();
   }
 });
+
+it("defaults to Anthropic Messages and labels messages deployments", async () => {
+  const { container, mount, unmount } = render(
+    <AiConnectionDeploymentManager
+      companyId="company"
+      connectionId="connection"
+      grantId="grant"
+      defaultProtocol="messages"
+      canManage
+      deployments={[{
+        id: "msg-verified",
+        companyId: "company",
+        connectionId: "connection",
+        modelId: "litellm-gpt",
+        displayName: null,
+        protocol: "messages",
+        status: "verified",
+        verifiedCredentialEpoch: 1,
+        lastError: null,
+        verifiedAt: new Date().toISOString(),
+        createdByUserId: "board",
+      }]}
+    />,
+  );
+  try {
+    await mount();
+    expect(container.textContent).toContain("Anthropic Messages · Verified");
+    const input = container.querySelector('input[aria-label="Deployment name"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "claude-via-litellm");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Add deployment")?.click());
+    expect(aiConnectionsApi.createDeployment).toHaveBeenCalledWith("company", "connection", { modelId: "claude-via-litellm", protocol: "messages" });
+  } finally {
+    await unmount();
+  }
+});

@@ -1084,7 +1084,7 @@ function Setup({
                                 </p>
                                 <p className="text-xs text-muted-foreground">
                                   {selectedDeployment
-                                    ? `${selectedDeployment.protocol === "responses" ? "Responses" : "Chat Completions"} · Model ${selectedDeployment.modelId}`
+                                    ? `${selectedDeployment.protocol === "responses" ? "Responses" : selectedDeployment.protocol === "messages" ? "Anthropic Messages" : "Chat Completions"} · Model ${selectedDeployment.modelId}`
                                     : "The selected deployment determines the model and protocol."}
                                 </p>
                               </div>

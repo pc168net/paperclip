@@ -1,0 +1,2 @@
+ALTER TABLE "ai_deployments" DROP CONSTRAINT "ai_deployments_protocol_check";--> statement-breakpoint
+ALTER TABLE "ai_deployments" ADD CONSTRAINT "ai_deployments_protocol_check" CHECK ("ai_deployments"."protocol" in ('responses', 'chat', 'messages'));

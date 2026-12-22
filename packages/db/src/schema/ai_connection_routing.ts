@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { check, foreignKey, integer, jsonb, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
-import type { AiConnectionPoolConfig, AiConnectionRouterSelection, AiDeploymentStatus } from "@paperclipai/shared";
+import type { AiConnectionPoolConfig, AiConnectionRouterSelection, AiDeploymentProtocol, AiDeploymentStatus } from "@paperclipai/shared";
 import { companies } from "./companies.js";
 import { agents } from "./agents.js";
 import { toolConnections } from "./tool_access.js";
@@ -45,7 +45,7 @@ export const aiDeployments = pgTable("ai_deployments", {
   connectionId: uuid("connection_id").notNull().references(() => toolConnections.id, { onDelete: "cascade" }),
   modelId: text("model_id").notNull(),
   displayName: text("display_name"),
-  protocol: text("protocol").$type<"responses" | "chat">().notNull(),
+  protocol: text("protocol").$type<AiDeploymentProtocol>().notNull(),
   status: text("status").$type<AiDeploymentStatus>().notNull().default("stale"),
   verifiedCredentialEpoch: integer("verified_credential_epoch").notNull().default(1),
   lastError: text("last_error"),
@@ -58,5 +58,5 @@ export const aiDeployments = pgTable("ai_deployments", {
   unique("ai_deployments_company_id_uq").on(table.companyId, table.id),
   foreignKey({ columns: [table.companyId, table.connectionId], foreignColumns: [toolConnections.companyId, toolConnections.id], name: "ai_deployments_company_connection_fk" }).onDelete("cascade"),
   check("ai_deployments_status_check", sql`${table.status} in ('stale', 'verified', 'failed')`),
-  check("ai_deployments_protocol_check", sql`${table.protocol} in ('responses', 'chat')`),
+  check("ai_deployments_protocol_check", sql`${table.protocol} in ('responses', 'chat', 'messages')`),
 ]);

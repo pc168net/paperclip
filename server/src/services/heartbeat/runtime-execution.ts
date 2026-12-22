@@ -626,11 +626,25 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   const routing = managedAiRuntime.config.managedAiRouting as Record<string, unknown> | undefined;
                   if (routing?.kind === "gateway" && typeof routing?.baseUrl === "string") {
                     const env = parseObject(managedAiRuntime.config.env);
-                    const credential = routing.auth === "none" ? "" : typeof env.PAPERCLIP_AI_PROVIDER_KEY === "string" ? env.PAPERCLIP_AI_PROVIDER_KEY : typeof env.OPENAI_API_KEY === "string" ? env.OPENAI_API_KEY : "";
+                    const credential = routing.auth === "none"
+                      ? ""
+                      : typeof env.PAPERCLIP_AI_PROVIDER_KEY === "string" && env.PAPERCLIP_AI_PROVIDER_KEY
+                        ? env.PAPERCLIP_AI_PROVIDER_KEY
+                        : typeof env.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY
+                          ? env.OPENAI_API_KEY
+                          : typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY
+                            ? env.ANTHROPIC_API_KEY
+                            : typeof env.ANTHROPIC_AUTH_TOKEN === "string" && env.ANTHROPIC_AUTH_TOKEN
+                              ? env.ANTHROPIC_AUTH_TOKEN
+                              : "";
                     const authHeaders: Record<string, string> = {};
-                    if (routing.auth === "api_key" && credential) authHeaders["api-key"] = credential;
-                    else if (routing.auth === "bearer" && credential) authHeaders["authorization"] = `Bearer ${credential}`;
-                    else if (credential) authHeaders["authorization"] = `Bearer ${credential}`;
+                    if (routing.auth === "api_key" && credential) {
+                      authHeaders[routing.protocol === "messages" ? "x-api-key" : "api-key"] = credential;
+                    } else if (routing.auth === "bearer" && credential) {
+                      authHeaders["authorization"] = `Bearer ${credential}`;
+                    } else if (credential) {
+                      authHeaders["authorization"] = `Bearer ${credential}`;
+                    }
 
                     const modelId = (receipt.model ?? nativeExecution?.provider?.model ?? (runtimeConfig?.model as string) ?? "unknown").replace(/^paperclip\//, "");
                     const calculated = await tryCalculateSpend(
@@ -855,11 +869,25 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   const routing = managedAiRuntime.config.managedAiRouting as Record<string, unknown> | undefined;
                   if (routing?.kind === "gateway" && typeof routing?.baseUrl === "string") {
                     const env = parseObject(managedAiRuntime.config.env);
-                    const credential = routing.auth === "none" ? "" : typeof env.PAPERCLIP_AI_PROVIDER_KEY === "string" ? env.PAPERCLIP_AI_PROVIDER_KEY : typeof env.OPENAI_API_KEY === "string" ? env.OPENAI_API_KEY : "";
+                    const credential = routing.auth === "none"
+                      ? ""
+                      : typeof env.PAPERCLIP_AI_PROVIDER_KEY === "string" && env.PAPERCLIP_AI_PROVIDER_KEY
+                        ? env.PAPERCLIP_AI_PROVIDER_KEY
+                        : typeof env.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY
+                          ? env.OPENAI_API_KEY
+                          : typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY
+                            ? env.ANTHROPIC_API_KEY
+                            : typeof env.ANTHROPIC_AUTH_TOKEN === "string" && env.ANTHROPIC_AUTH_TOKEN
+                              ? env.ANTHROPIC_AUTH_TOKEN
+                              : "";
                     const authHeaders: Record<string, string> = {};
-                    if (routing.auth === "api_key" && credential) authHeaders["api-key"] = credential;
-                    else if (routing.auth === "bearer" && credential) authHeaders["authorization"] = `Bearer ${credential}`;
-                    else if (credential) authHeaders["authorization"] = `Bearer ${credential}`;
+                    if (routing.auth === "api_key" && credential) {
+                      authHeaders[routing.protocol === "messages" ? "x-api-key" : "api-key"] = credential;
+                    } else if (routing.auth === "bearer" && credential) {
+                      authHeaders["authorization"] = `Bearer ${credential}`;
+                    } else if (credential) {
+                      authHeaders["authorization"] = `Bearer ${credential}`;
+                    }
 
                     const modelId = (receipt.model ?? nativeExecution?.provider?.model ?? (runtimeConfig?.model as string) ?? "unknown").replace(/^paperclip\//, "");
                     const calculated = await tryCalculateSpend(

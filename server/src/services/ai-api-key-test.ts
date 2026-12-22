@@ -121,11 +121,21 @@ export async function validateAiApiKey(
     response = await request(endpoint, {
       redirect: "error",
       signal: AbortSignal.timeout(15000),
-      headers:
-        provider === "google" ? { "x-goog-api-key": key } : provider === "anthropic"
-          ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
-          : custom && routing?.auth === "api_key"
-            ? { "api-key": key }
+      headers: custom
+        ? routing?.auth === "none"
+          ? {}
+          : routing?.auth === "api_key"
+            ? routing.protocol === "messages"
+              ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
+              : { "api-key": key }
+            : {
+                Authorization: `Bearer ${key}`,
+                ...(routing?.protocol === "messages" ? { "anthropic-version": "2023-06-01" } : {}),
+              }
+        : provider === "google"
+          ? { "x-goog-api-key": key }
+          : provider === "anthropic"
+            ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
             : { Authorization: `Bearer ${key}` },
     });
   } catch (error) {

@@ -180,7 +180,7 @@ export function aiConnectionService(db: Db) {
               connectionId: deployment.connectionId,
               modelId: deployment.modelId,
               displayName: deployment.displayName,
-              protocol: deployment.protocol as "responses" | "chat",
+              protocol: deployment.protocol as "responses" | "chat" | "messages",
               status: deployment.status as "stale" | "verified" | "failed",
               verifiedCredentialEpoch: deployment.verifiedCredentialEpoch,
               lastError: deployment.lastError,

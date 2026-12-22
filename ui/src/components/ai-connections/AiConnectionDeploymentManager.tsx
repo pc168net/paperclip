@@ -1,16 +1,23 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import type { AiDeploymentSummary } from "@paperclipai/shared";
+import type { AiDeploymentProtocol, AiDeploymentSummary } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+
+function deploymentProtocolLabel(protocol: AiDeploymentProtocol): string {
+  if (protocol === "responses") return "Responses";
+  if (protocol === "messages") return "Anthropic Messages";
+  return "Chat Completions";
+}
 
 export function AiConnectionDeploymentManager({
   companyId,
   connectionId,
   grantId,
   deployments,
+  defaultProtocol = "responses",
   canManage,
   isLoading = false,
   error,
@@ -21,6 +28,7 @@ export function AiConnectionDeploymentManager({
   connectionId: string;
   grantId?: string;
   deployments: AiDeploymentSummary[];
+  defaultProtocol?: AiDeploymentProtocol;
   canManage: boolean;
   isLoading?: boolean;
   error?: Error | null;
@@ -28,7 +36,7 @@ export function AiConnectionDeploymentManager({
   onRetry?: () => void;
 }) {
   const [deploymentName, setDeploymentName] = useState("");
-  const [protocol, setProtocol] = useState<"responses" | "chat">("responses");
+  const [protocol, setProtocol] = useState<AiDeploymentProtocol>(defaultProtocol);
 
   const createDeployment = useMutation({
     mutationFn: () => aiConnectionsApi.createDeployment(companyId, connectionId, { modelId: deploymentName.trim(), protocol }),
@@ -73,12 +81,13 @@ export function AiConnectionDeploymentManager({
               onChange={(event) => setDeploymentName(event.target.value)}
               placeholder="Azure Portal deployment name"
             />
-            <Select value={protocol} onValueChange={(value) => setProtocol(value as "responses" | "chat")}>
+            <Select value={protocol} onValueChange={(value) => setProtocol(value as AiDeploymentProtocol)}>
               <SelectTrigger aria-label="Deployment protocol" className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="responses">Responses</SelectItem>
+                <SelectItem value="messages">Anthropic Messages</SelectItem>
                 <SelectItem value="chat">Chat Completions</SelectItem>
               </SelectContent>
             </Select>
@@ -109,7 +118,7 @@ export function AiConnectionDeploymentManager({
               <div className="space-y-1">
                 <p className="font-medium">{deployment.displayName ?? deployment.modelId}</p>
                 <p className="text-xs text-muted-foreground">
-                  {deployment.protocol === "responses" ? "Responses" : "Chat Completions"} · {deployment.status === "verified" ? "Verified" : deployment.status === "stale" ? "Stale" : "Failed"}
+                  {deploymentProtocolLabel(deployment.protocol)} · {deployment.status === "verified" ? "Verified" : deployment.status === "stale" ? "Stale" : "Failed"}
                 </p>
                 {deployment.status !== "verified" && deployment.lastError ? (
                   <p className="break-words text-xs text-destructive">{deployment.lastError}</p>

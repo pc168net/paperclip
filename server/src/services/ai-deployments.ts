@@ -11,7 +11,22 @@ function headers(credential: string, auth: AiProviderRouting["auth"]): HeadersIn
   };
 }
 
-function headersWithAuth(credential: string, auth: AiProviderRouting["auth"]): HeadersInit {
+function headersWithAuth(
+  credential: string,
+  auth: AiProviderRouting["auth"],
+  protocol: AiDeploymentProtocol,
+): HeadersInit {
+  if (protocol === "messages") {
+    return {
+      "content-type": "application/json",
+      "anthropic-version": "2023-06-01",
+      ...(auth === "api_key"
+        ? { "x-api-key": credential }
+        : auth === "bearer"
+          ? { Authorization: `Bearer ${credential}` }
+          : {}),
+    };
+  }
   return {
     "content-type": "application/json",
     ...(auth === "api_key" ? { "api-key": credential } : auth === "bearer" ? { Authorization: `Bearer ${credential}` } : {}),
@@ -50,30 +65,42 @@ export async function verifyAiDeployment(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const baseUrl = (routing.baseUrl ?? "").replace(/\/+$/, "");
   if (!baseUrl || routing.kind === "bedrock") return { ok: false, error: "This connection does not expose a deployable HTTP endpoint." };
-  const path = deployment.protocol === "responses" ? "responses" : "chat/completions";
+  const url = deployment.protocol === "messages"
+    ? (baseUrl.endsWith("/v1") ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`)
+    : `${baseUrl}/${deployment.protocol === "responses" ? "responses" : "chat/completions"}`;
   const body = deployment.protocol === "responses"
     ? { model: deployment.modelId, input: "ping", max_output_tokens: 16 }
     : { model: deployment.modelId, messages: [{ role: "user", content: "ping" }], max_tokens: 1 };
-  const url = `${baseUrl}/${path}`;
-  const azureFallback = isAzureOpenAiGateway(routing) && routing.auth === "api_key";
+  const azureFallback = deployment.protocol !== "messages" && isAzureOpenAiGateway(routing) && routing.auth === "api_key";
 
-  const probe = async (auth: AiProviderRouting["auth"]): Promise<Response> => request(url, {
+  const probe = async (auth: AiProviderRouting["auth"], requestBody: Record<string, unknown>): Promise<Response> => request(url, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(20_000),
-    headers: headersWithAuth(credential, auth),
-    body: JSON.stringify(body),
+    headers: headersWithAuth(credential, auth, deployment.protocol),
+    body: JSON.stringify(requestBody),
   });
 
+  const probeWithFallback = async (auth: AiProviderRouting["auth"]): Promise<Response> => {
+    const first = await probe(auth, body);
+    if (first.ok || deployment.protocol !== "chat" || first.status !== 400) return first;
+    await first.body?.cancel();
+    return probe(auth, {
+      model: deployment.modelId,
+      messages: [{ role: "user", content: "ping" }],
+      max_completion_tokens: 16,
+    });
+  };
+
   try {
-    const response = await probe(azureFallback ? "api_key" : routing.auth);
+    const response = await probeWithFallback(azureFallback ? "api_key" : routing.auth);
     await response.body?.cancel();
     if (response.ok) return { ok: true };
     if (!azureFallback || (response.status !== 401 && response.status !== 403)) {
       return { ok: false, error: messageForStatus(response.status) };
     }
 
-    const retry = await probe("bearer");
+    const retry = await probeWithFallback("bearer");
     await retry.body?.cancel();
     return retry.ok ? { ok: true } : { ok: false, error: messageForStatus(retry.status) };
   } catch (error) {

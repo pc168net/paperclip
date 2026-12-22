@@ -30,6 +30,33 @@ describe("validateAiApiKey custom gateways", () => {
   });
 
   it.each([
+    ["api_key", "x-api-key", "fixture-key"],
+    ["bearer", "Authorization", "Bearer fixture-key"],
+  ] as const)("respects %s authentication header for Anthropic Messages custom gateways", async (auth, header, value) => {
+    const request = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get(header)).toBe(value);
+      expect(headers.get("anthropic-version")).toBe("2023-06-01");
+      return new Response(JSON.stringify({ data: [{ id: "claude-via-litellm" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    await validateAiApiKey("anthropic", "fixture-key", request, {
+      kind: "gateway",
+      protocol: "messages",
+      auth,
+      baseUrl: "https://litellm.example",
+      models: [],
+    });
+    expect(request).toHaveBeenCalledWith(
+      "https://litellm.example/models",
+      expect.objectContaining({ redirect: "error" }),
+    );
+  });
+
+  it.each([
     [401, "ai_connection_api_key_rejected"],
     [403, "ai_connection_api_key_rejected"],
     [404, "ai_connection_base_url_invalid"],

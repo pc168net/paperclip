@@ -101,6 +101,11 @@ export function ManagedAiConnectionDetails({
           connectionId={connection.id}
           grantId={grantId}
           deployments={deployments.data ?? []}
+          defaultProtocol={
+            account.routing.protocol === "messages" || account.routing.protocol === "chat"
+              ? account.routing.protocol
+              : "responses"
+          }
           canManage={canManageDeployments}
           isLoading={deployments.isPending}
           error={deployments.error}

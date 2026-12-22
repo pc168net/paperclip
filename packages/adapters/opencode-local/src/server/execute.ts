@@ -63,6 +63,7 @@ import {
 import { removeMaintainerOnlySkillSymlinks } from "@paperclipai/adapter-utils/server-utils";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
 import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
+import { rewriteOpenCodeGatewayConfig, startOpenCodeGatewayProxy, type OpenCodeGatewayProxy } from "./gateway-proxy.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { resolveOpenCodeSkillsHome } from "./skills.js";
 
@@ -504,6 +505,26 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
     }
 
+    let gatewayProxy: OpenCodeGatewayProxy | null = null;
+    if (
+      !executionTargetIsRemote &&
+      preparedRuntimeConfig.env.PAPERCLIP_AI_PROVIDER_URL &&
+      preparedRuntimeConfig.env.OPENCODE_CONFIG_CONTENT
+    ) {
+      const proxy = await startOpenCodeGatewayProxy({
+        baseUrl: preparedRuntimeConfig.env.PAPERCLIP_AI_PROVIDER_URL,
+        apiKey: preparedRuntimeConfig.env.PAPERCLIP_AI_PROVIDER_KEY ?? "",
+        auth: preparedRuntimeConfig.env.PAPERCLIP_AI_PROVIDER_AUTH ?? "bearer",
+      });
+      const rewritten = rewriteOpenCodeGatewayConfig(preparedRuntimeConfig.env.OPENCODE_CONFIG_CONTENT, proxy);
+      if (rewritten) {
+        gatewayProxy = proxy;
+        preparedRuntimeConfig.env.OPENCODE_CONFIG_CONTENT = rewritten;
+      } else {
+        await proxy.close();
+      }
+    }
+
     const runtimeSessionParams = parseObject(runtime.sessionParams);
     const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
     const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
@@ -817,6 +838,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await providerStop.collectBeforeRestore();
       } finally {
         await Promise.all([
+          gatewayProxy?.close(),
           paperclipBridge?.stop(),
           restoreRemoteWorkspace?.(),
           localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
