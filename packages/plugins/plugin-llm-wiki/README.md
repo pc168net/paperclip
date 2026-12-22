@@ -22,6 +22,9 @@ The alpha surface includes:
 - Paperclip-derived distillation maintains `wiki/projects/<slug>/standup.md` as the executive current-state view for each represented project, alongside durable `wiki/projects/<slug>/index.md` knowledge pages
 - wiki page writes with plugin path validation, atomic local-folder writes, metadata/revision rows, backlink extraction, and optional stale-hash protection
 - wiki tools for search/read/write/propose patch/source/log/index/backlinks workflows
+- PDF/Office uploads (`.pdf`, `.docx`, `.xlsx`, `.xlsm`, `.pptx`): the raw source starts as a placeholder, the original is attached to the ingest issue, and the operation prompt tells the Wiki Maintainer to download and convert it with the document tools from `deploy/local/1-platform/Containerfile.document-tools` (the read paths of the Anthropic pdf/docx/xlsx/pptx skills); legacy `.doc`/`.xls`/`.ppt` are refused in the upload dialog
+- operation issues settle when their agent run ends; pages edited directly on disk are reindexed afterwards
+- wiki git history: every change under the wiki root is committed (per operation run, and batched for plugin-side writes); the repository lives next to the root (`<root>.git`, outside the agent-writable tree) with a `.git` gitfile in the root, history from a `.git` directory found in the root is copied in once by a hardened `git fetch` (the directory itself is never adopted or written into), a root nested in another repository is left alone, and `gitAutoCommit: false` in the plugin config turns it off
 
 ## Phase 5 Security Gate
 

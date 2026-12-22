@@ -1,0 +1,5 @@
+# 機密檔集中在 secrets/（paperclip.env、litellm.env、admin-credentials.json、test-board-key.json）
+secrets/
+# 3-tests 的瀏覽器測試套件（npm install --prefix .tools playwright-core）
+.tools/
+__pycache__/

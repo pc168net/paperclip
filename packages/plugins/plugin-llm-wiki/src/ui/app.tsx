@@ -21,6 +21,7 @@ import {
 } from "@paperclipai/plugin-sdk/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type AnchorHTMLAttributes, type CSSProperties, type ReactElement, type ReactNode } from "react";
 import { readIngestOperationIssueId, uploadIssueAttachmentFile } from "./issue-attachments.js";
+import { documentSourceFormat, documentSourcePlaceholder, legacyDocumentReplacement } from "../wiki/document-sources.js";
 
 // ---------------------------------------------------------------------------
 // Shared design tokens — copied from the UX wireframe shared.css so the plugin
@@ -1854,11 +1855,22 @@ function IngestFilesModal({
 
   async function confirm() {
     if (busy || files.length === 0) return;
+    const legacy = files.filter((item) => legacyDocumentReplacement(item.file.name));
+    if (legacy.length > 0) {
+      const formats = [...new Set(legacy.map((item) => `.${legacyDocumentReplacement(item.file.name)}`))].join(" / ");
+      setErrorMsg(`Older Office formats cannot be converted: ${legacy.map((item) => item.file.name).join(", ")}. Save them as ${formats} and add them again.`);
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
       for (const item of files) {
-        const contents = await item.file.text();
+        // PDF/Office files are binary: capture a placeholder and let the Wiki Maintainer
+        // convert the attached original instead of storing garbled text.
+        const documentFormat = documentSourceFormat(item.file.name);
+        const contents = documentFormat
+          ? documentSourcePlaceholder({ fileName: item.file.name, fileSize: item.file.size, format: documentFormat })
+          : await item.file.text();
         const result = await ingest({
           companyId,
           spaceSlug: targetSpaceSlug,
@@ -1871,6 +1883,7 @@ function IngestFilesModal({
             fileSize: item.file.size,
             fileType: item.file.type || null,
             lastModified: item.file.lastModified,
+            ...(documentFormat ? { documentFormat } : {}),
           },
         });
         await uploadIssueAttachmentFile({
@@ -4344,6 +4357,7 @@ type QueryStreamEvent = {
   eventType?: string;
   stream?: string | null;
   answer?: string;
+  text?: string;
 };
 
 function QueryTab({ context, overview }: { context: { companyId: string | null }; overview: OverviewData }) {
@@ -4379,26 +4393,40 @@ function QueryTab({ context, overview }: { context: { companyId: string | null }
     companyId: context.companyId ?? undefined,
   });
 
+  // Several SSE messages can land before React commits, so read the full event
+  // buffer from a cursor instead of only `lastEvent`, which would skip deltas.
+  const streamCursor = useRef<{ channel: string | null; seen: number }>({ channel: null, seen: 0 });
   useEffect(() => {
-    if (!activeEntry || !stream.lastEvent) return;
-    const event = stream.lastEvent;
+    if (!activeEntry) return;
+    const cursor = streamCursor.current;
+    if (cursor.channel !== activeEntry.channel) {
+      cursor.channel = activeEntry.channel;
+      cursor.seen = 0;
+    }
+    if (stream.events.length < cursor.seen) cursor.seen = 0;
+    const fresh = stream.events.slice(cursor.seen);
+    if (fresh.length === 0) return;
+    cursor.seen = stream.events.length;
     setThread((prev) => prev.map((entry) => {
       if (entry.id !== activeEntry.id) return entry;
-      if (event.type === "agent.event" && event.eventType === "chunk" && event.message && event.stream !== "stderr") {
-        return { ...entry, answer: entry.answer + event.message, status: "running" };
+      let next = entry;
+      for (const event of fresh) {
+        if (next.status === "done" || next.status === "error") break;
+        if (event.type === "query.delta" && event.text) {
+          next = { ...next, answer: next.answer + event.text, status: "running" };
+        } else if (event.type === "query.done") {
+          next = { ...next, status: "done", answer: event.answer ?? next.answer };
+        } else if (event.type === "query.error") {
+          next = { ...next, status: "error", errorMessage: event.message ?? "agent session error" };
+        }
       }
-      if (event.type === "query.done") {
-        return { ...entry, status: "done", answer: event.answer ?? entry.answer };
-      }
-      if (event.type === "query.error") {
-        return { ...entry, status: "error", errorMessage: event.message ?? "agent session error" };
-      }
-      return entry;
+      return next;
     }));
-    if (event.type === "query.done" && event.answer && !fileBody.trim()) {
-      setFileBody(event.answer);
+    const done = fresh.find((event) => event.type === "query.done");
+    if (done?.answer && !fileBody.trim()) {
+      setFileBody(done.answer);
     }
-  }, [fileBody, stream.lastEvent, activeEntry?.id]);
+  }, [fileBody, stream.events, activeEntry?.id, activeEntry?.channel]);
 
   async function send() {
     if (!context.companyId || !prompt.trim()) return;

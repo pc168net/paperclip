@@ -1040,7 +1040,7 @@ export async function createApp(
       { scheduler, jobStore },
       { workerManager },
       { toolDispatcher },
-      { workerManager },
+      { workerManager, streamBus: workerManager.streamBus },
       { toolGateway },
     ),
   );

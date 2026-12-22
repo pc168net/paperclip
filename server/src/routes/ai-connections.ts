@@ -28,6 +28,7 @@ import {
   type AiConnectionList,
   aiConnectionPoolConfigSchema,
   aiProviderRoutingSchema,
+  getAiGatewayInsecureHttpHosts,
   aiConnectionMetadataSchema,
   createAiDeploymentSchema,
   type AiDeploymentSummary,
@@ -320,6 +321,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       currentUserId,
       pools: await pools.selectable(companyId, currentUserId),
       canManageConnections,
+      insecureHttpGatewayHosts: getAiGatewayInsecureHttpHosts(),
       connections: canManageConnections ? connections : connections.map((connection) => ({
         ...connection,
         deployments: connection.deployments?.filter((deployment) => deployment.status === "verified"),

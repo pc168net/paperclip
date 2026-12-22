@@ -5,7 +5,7 @@ import type {
   AdapterSessionCodec,
   ServerAdapterModule,
 } from "@paperclipai/adapter-utils";
-import { aiProviderRoutingSchema } from "@paperclipai/shared";
+import { aiProviderRoutingSchema, isAiGatewayHttpAllowed } from "@paperclipai/shared";
 import {
   joinPromptSections,
   parseObject,
@@ -46,8 +46,8 @@ function resolveRoute(config: Record<string, unknown>) {
   }
   const baseUrl = parsed.data.baseUrl?.replace(/\/+$/, "") ?? "";
   const url = new URL(baseUrl);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
-    throw new Error("Custom endpoint must use HTTPS (or a loopback HTTP endpoint).");
+  if (url.protocol !== "https:" && !isAiGatewayHttpAllowed(url)) {
+    throw new Error("Custom endpoint must use HTTPS (or a loopback / PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS HTTP endpoint).");
   }
   return { ...parsed.data, baseUrl };
 }

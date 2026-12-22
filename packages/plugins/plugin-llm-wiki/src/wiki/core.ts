@@ -21,6 +21,8 @@ import {
   REQUIRED_WIKI_DIRECTORIES,
   REQUIRED_WIKI_FILES,
 } from "../templates.js";
+import { createWikiCommitScheduler, type WikiCommitResult } from "./git.js";
+import { createSessionTextDecoder, finalQueryAnswer } from "./session-text.js";
 
 export const DEFAULT_WIKI_ID = "default";
 export const DEFAULT_SPACE_SLUG = "default";
@@ -501,6 +503,52 @@ function stableSpaceId(input: { companyId: string; wikiId: string; slug: string 
 function normalizeLimit(value: unknown, fallback: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(1, Math.min(max, Math.floor(value)));
+}
+
+async function gitAutoCommitEnabled(ctx: PluginContext, companyId: string): Promise<boolean> {
+  const config = await ctx.config.get(companyId).catch(() => ({}));
+  return (config as { gitAutoCommit?: unknown }).gitAutoCommit !== false;
+}
+
+async function resolveWikiGitRoot(ctx: PluginContext, companyId: string): Promise<string | null> {
+  if (!(await gitAutoCommitEnabled(ctx, companyId))) return null;
+  const folder = await ctx.localFolders.status(companyId, WIKI_ROOT_FOLDER_KEY).catch(() => null);
+  return folder?.configured ? folder.realPath ?? folder.path : null;
+}
+
+function logWikiCommit(ctx: PluginContext, rootPath: string, result: WikiCommitResult) {
+  if (result.status === "committed") {
+    ctx.logger.info("LLM Wiki committed wiki changes", { rootPath, commit: result.commit, changedFiles: result.changedFiles });
+  } else if (result.status === "failed" || (result.status === "skipped" && (result.reason === "wiki_root_inside_other_repository" || result.reason.startsWith("wiki_repo_config_untrusted")))) {
+    ctx.logger.warn("LLM Wiki could not commit wiki changes", { rootPath, ...result });
+  } else {
+    ctx.logger.debug("LLM Wiki git commit not needed", { rootPath, ...result });
+  }
+}
+
+const wikiCommitSchedulers = new WeakMap<PluginContext, ReturnType<typeof createWikiCommitScheduler>>();
+
+function wikiCommitScheduler(ctx: PluginContext) {
+  let scheduler = wikiCommitSchedulers.get(ctx);
+  if (!scheduler) {
+    scheduler = createWikiCommitScheduler({ onResult: (rootPath, result) => logWikiCommit(ctx, rootPath, result) });
+    wikiCommitSchedulers.set(ctx, scheduler);
+  }
+  return scheduler;
+}
+
+/** Every plugin-side wiki write goes through here so it lands in the wiki's git history. */
+async function writeWikiFile(ctx: PluginContext, companyId: string, relativePath: string, contents: string) {
+  await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, relativePath, contents);
+  const rootPath = await resolveWikiGitRoot(ctx, companyId);
+  if (rootPath) wikiCommitScheduler(ctx).schedule(rootPath, relativePath);
+}
+
+/** Commit everything under the wiki root now, e.g. after an agent run edited files directly. */
+export async function commitWikiChanges(ctx: PluginContext, companyId: string, summary: string): Promise<WikiCommitResult> {
+  const rootPath = await resolveWikiGitRoot(ctx, companyId);
+  if (!rootPath) return { status: "skipped", reason: "wiki_git_disabled_or_unconfigured" };
+  return wikiCommitScheduler(ctx).flush(rootPath, summary);
 }
 
 function contentHash(contents: string): string {
@@ -1646,7 +1694,17 @@ async function resolveSelectedProject(ctx: PluginContext, companyId: string, bin
   return ctx.projects.get(binding.resolvedId, companyId);
 }
 
+function frontmatterTitle(contents: string): string | null {
+  const frontmatter = contents.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1];
+  const raw = frontmatter?.match(/^title:\s*(.+?)\s*$/m)?.[1];
+  if (!raw) return null;
+  const unquoted = raw.replace(/^(["'])(.*)\1$/, "$2").trim();
+  return unquoted || null;
+}
+
 function inferTitle(path: string, contents: string): string {
+  const fromFrontmatter = frontmatterTitle(contents);
+  if (fromFrontmatter) return fromFrontmatter;
   const heading = contents.match(/^#\s+(.+)$/m)?.[1]?.trim();
   if (heading) return heading;
   const filename = path.split("/").pop()?.replace(/\.md$/i, "") ?? path;
@@ -1671,6 +1729,12 @@ function extractWikiLinks(contents: string): string[] {
   const wikiTokenPattern = /\bwiki\/[A-Za-z0-9._/-]+\.md\b/g;
   for (const match of contents.matchAll(wikiTokenPattern)) {
     links.add(match[0]);
+  }
+  // Obsidian-style links, the wiki schema's cross-link convention: [[wiki/concepts/x]], [[wiki/concepts/x|label]].
+  const obsidianLinkPattern = /\[\[(wiki\/[^\]|#]+?)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
+  for (const match of contents.matchAll(obsidianLinkPattern)) {
+    const target = match[1].trim();
+    links.add(target.endsWith(".md") ? target : `${target}.md`);
   }
   return [...links].sort();
 }
@@ -1846,7 +1910,7 @@ export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
   assertPageWriteAllowed(path, input.writer);
   const current = await readCurrentWithHash(ctx, input.companyId, path, space);
   assertExpectedHash(input.expectedHash, current.hash, path);
-  await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, path), input.contents);
+  await writeWikiFile(ctx, input.companyId, spaceRelativePath(space, path), input.contents);
   const metadata = await upsertPageMetadata(ctx, {
     companyId: input.companyId,
     wikiId,
@@ -1861,6 +1925,52 @@ export async function writeWikiPage(ctx: PluginContext, input: WritePageInput) {
   return { status: "ok", wikiId, spaceSlug: space.slug, path, previousHash: current.hash, ...metadata };
 }
 
+/**
+ * Bring the page index in line with the markdown files on disk. Agents may edit
+ * pages with their own file tools instead of wiki_write_page, which leaves the
+ * index (titles, links, revisions) behind the files. Only new or changed pages
+ * get a metadata upsert and a revision; their recorded source refs are kept.
+ */
+export async function reindexWikiPagesFromDisk(ctx: PluginContext, input: {
+  companyId: string;
+  wikiId?: string | null;
+  spaceSlug?: string | null;
+  operationId?: string | null;
+}) {
+  const wikiId = normalizeWikiId(input.wikiId);
+  const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
+  const rows = await ctx.db.query<{ path: string; content_hash: string | null; source_refs: unknown }>(
+    `SELECT path, content_hash, source_refs
+       FROM ${tableName(ctx.db.namespace, "wiki_pages")}
+      WHERE company_id = $1 AND wiki_id = $2 AND space_id = $3`,
+    [input.companyId, wikiId, space.id],
+  );
+  const indexed = new Map(rows.map((row) => [row.path, row]));
+  const files = (await listLocalFiles(ctx, { companyId: input.companyId, space, relativePath: "wiki" }))
+    .filter((entry) => entry.path.endsWith(".md"))
+    .sort((left, right) => left.path.localeCompare(right.path));
+  const updatedPaths: string[] = [];
+  for (const file of files) {
+    const current = await readCurrentWithHash(ctx, input.companyId, file.path, space);
+    if (current.contents == null) continue;
+    const row = indexed.get(file.path);
+    if (row?.content_hash === current.hash) continue;
+    await upsertPageMetadata(ctx, {
+      companyId: input.companyId,
+      wikiId,
+      spaceId: space.id,
+      path: file.path,
+      contents: current.contents,
+      summary: row ? "Reindexed changed page from disk" : "Indexed page from disk",
+      sourceRefs: row?.source_refs,
+      operationId: input.operationId,
+    });
+    updatedPaths.push(file.path);
+  }
+  if (updatedPaths.length > 0) await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
+  return { status: "ok", wikiId, spaceSlug: space.slug, scannedCount: files.length, updatedPaths };
+}
+
 export async function captureWikiSource(ctx: PluginContext, input: CaptureSourceInput) {
   const wikiId = normalizeWikiId(input.wikiId);
   const space = await resolveSpace(ctx, { companyId: input.companyId, wikiId, spaceSlug: input.spaceSlug });
@@ -1870,7 +1980,7 @@ export async function captureWikiSource(ctx: PluginContext, input: CaptureSource
   const rawPath = input.rawPath
     ? assertRawPath(input.rawPath)
     : assertRawPath(`raw/${new Date().toISOString().slice(0, 10)}-${slugify(title)}-${hash.slice(0, 8)}.md`);
-  await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, rawPath), input.contents);
+  await writeWikiFile(ctx, input.companyId, spaceRelativePath(space, rawPath), input.contents);
   await upsertWikiInstance(ctx, { companyId: input.companyId, wikiId });
   const sourceId = randomUUID();
   await ctx.db.execute(
@@ -2204,7 +2314,7 @@ export async function bootstrapWikiRoot(ctx: PluginContext, input: BootstrapInpu
     } catch {
       // Missing files are initialized below. Existing files are intentionally preserved.
     }
-    await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, file.path, file.contents);
+    await writeWikiFile(ctx, input.companyId, file.path, file.contents);
     writtenFiles.push(path);
   }
 
@@ -2264,7 +2374,7 @@ async function bootstrapSpaceFiles(ctx: PluginContext, companyId: string, space:
     } catch {
       // Missing files are initialized below. Existing files are intentionally preserved.
     }
-    await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, physicalPath, file.contents);
+    await writeWikiFile(ctx, companyId, physicalPath, file.contents);
     writtenFiles.push(path);
   }
   return { writtenFiles, preservedFiles };
@@ -3781,6 +3891,87 @@ export async function handlePaperclipEventIngestion(ctx: PluginContext, event: P
   return { status: "skipped", reason: "unsupported_event" };
 }
 
+export const OPERATION_RUN_SETTLEMENT_EVENTS = ["agent.run.finished", "agent.run.failed"] as const;
+
+export type OperationRunSettlementResult =
+  | { status: "skipped"; reason: string }
+  | { status: "settled"; operationId: string; issueStatus: "done" | "blocked"; reindexedPaths: string[]; commit: string | null }
+  | { status: "recorded"; operationId: string; reindexedPaths: string[]; commit: string | null };
+
+function parseOperationOriginId(originId: string | null | undefined): { wikiId: string; spaceSlug: string; operationId: string } | null {
+  const match = originId?.match(/^wiki:([^:]+):(?:space:([^:]+):)?operation:(.+)$/);
+  if (!match) return null;
+  return { wikiId: match[1], spaceSlug: match[2] ?? DEFAULT_SPACE_SLUG, operationId: match[3] };
+}
+
+/**
+ * Paperclip's stranded-issue recovery deliberately skips plugin-origin issues and
+ * leaves their lifecycle to the plugin. Operation issues are worked by a normal
+ * assignment run, and the agent often finishes with a summary comment but no
+ * status change, so settle the issue here once that run ends. A disposition the
+ * agent did set (done, blocked, in_review, ...) is left alone. After a successful
+ * run the page index is also brought in line with the files the agent edited,
+ * and whatever the run changed is committed to the wiki's git history.
+ */
+export async function settleOperationIssueAfterRun(ctx: PluginContext, event: PluginEvent): Promise<OperationRunSettlementResult> {
+  const payload = eventPayload(event);
+  const issueId = stringField(payload.issueId);
+  if (!issueId) return { status: "skipped", reason: "no_issue" };
+  const issue = await ctx.issues.get(issueId, event.companyId);
+  if (!issue) return { status: "skipped", reason: "missing_issue" };
+  if (!isLlmWikiOperationIssue(issue)) return { status: "skipped", reason: "not_plugin_operation" };
+  const origin = parseOperationOriginId(issue.originId);
+  if (!origin) return { status: "skipped", reason: "missing_operation" };
+  const { operationId } = origin;
+
+  const succeeded = event.eventType === "agent.run.finished";
+  let reindexedPaths: string[] = [];
+  if (succeeded) {
+    try {
+      const reindex = await reindexWikiPagesFromDisk(ctx, {
+        companyId: event.companyId,
+        wikiId: origin.wikiId,
+        spaceSlug: origin.spaceSlug,
+        operationId,
+      });
+      reindexedPaths = reindex.updatedPaths;
+    } catch (error) {
+      ctx.logger.warn("LLM Wiki could not reindex pages after operation run", {
+        operationId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  const operationType = issue.originKind?.split(":").pop() ?? "operation";
+  const committed = await commitWikiChanges(
+    ctx,
+    event.companyId,
+    `${operationType}${succeeded ? "" : " (failed run)"} | ${issue.title}${issue.identifier ? ` (${issue.identifier})` : ""}`,
+  );
+  const commit = committed.status === "committed" ? committed.commit : null;
+  if (issue.status !== "todo" && issue.status !== "in_progress") {
+    return reindexedPaths.length > 0 || commit
+      ? { status: "recorded", operationId, reindexedPaths, commit }
+      : { status: "skipped", reason: "disposition_set" };
+  }
+
+  const failure = stringField(payload.error) ?? stringField(payload.errorCode) ?? "the agent run failed";
+  await markOperation(ctx, {
+    companyId: event.companyId,
+    operationId,
+    status: succeeded ? "done" : "failed",
+    runId: stringField(payload.runId),
+    warning: succeeded ? null : failure,
+    affectedPages: reindexedPaths.map((path) => ({ path })),
+  });
+  const issueStatus = succeeded ? "done" : "blocked";
+  await ctx.issues.update(issue.id, { status: issueStatus }, event.companyId);
+  if (!succeeded) {
+    await ctx.issues.createComment(issue.id, `LLM Wiki operation failed: ${failure}`, event.companyId);
+  }
+  return { status: "settled", operationId, issueStatus, reindexedPaths, commit };
+}
+
 function queryStreamChannel(operationId: string): string {
   return `llm-wiki:query:${operationId}`;
 }
@@ -3900,12 +4091,27 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
   });
 
   let answer = "";
+  const decoder = createSessionTextDecoder();
   const sendResult = await ctx.agents.sessions.sendMessage(session.sessionId, input.companyId, {
     prompt,
     reason: "LLM Wiki query",
     onEvent: (event) => {
-      if (event.eventType === "chunk" && event.stream !== "stderr" && event.message) {
-        answer += event.message;
+      // Only the run's stdout carries the reply; run events ("run started", startup steps) arrive with
+      // another stream and stderr is diagnostics.
+      if (event.eventType === "chunk" && event.stream === "stdout" && event.message) {
+        const text = decoder.push(event.message);
+        if (text) {
+          answer += text;
+          ctx.streams.emit(channel, {
+            type: "query.delta",
+            operationId: operation.operationId,
+            querySessionId: operation.operationId,
+            text,
+          });
+        }
+      }
+      if (isTerminalSessionEvent(event) && event.eventType === "done") {
+        answer = finalQueryAnswer(event.message, answer);
       }
       ctx.streams.emit(channel, {
         type: "agent.event",
@@ -3928,7 +4134,7 @@ export async function startWikiQuerySession(ctx: PluginContext, input: QuerySess
           sessionId: session.sessionId,
           runId: event.runId,
           answer,
-          message: event.message,
+          message: event.eventType === "done" ? null : event.message,
         });
         ctx.streams.close(channel);
         void markOperation(ctx, {
@@ -4201,7 +4407,7 @@ export async function registerWikiTools(ctx: PluginContext) {
       current = "# Log\n\nAppend-only chronological record of wiki operations.\n";
     }
     const next = `${current.trimEnd()}\n\n- ${new Date().toISOString()} ${entry}\n`;
-    await ctx.localFolders.writeTextAtomic(companyId, WIKI_ROOT_FOLDER_KEY, spaceRelativePath(space, "wiki/log.md"), next);
+    await writeWikiFile(ctx, companyId, spaceRelativePath(space, "wiki/log.md"), next);
     await upsertPageMetadata(ctx, {
       companyId,
       wikiId,
@@ -4460,7 +4666,7 @@ export async function writeTemplate(ctx: PluginContext, input: { companyId: stri
   if (!isTemplateFile(input.path)) {
     throw new Error(`template path must be one of ${TEMPLATE_FILES.join(", ")}`);
   }
-  await ctx.localFolders.writeTextAtomic(input.companyId, WIKI_ROOT_FOLDER_KEY, input.path, input.contents);
+  await writeWikiFile(ctx, input.companyId, input.path, input.contents);
   return { status: "ok", path: input.path, hash: contentHash(input.contents) };
 }
 

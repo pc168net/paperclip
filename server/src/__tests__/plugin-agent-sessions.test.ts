@@ -101,6 +101,8 @@ describe("plugin agent sessions", () => {
     expect(notifyWorker).toHaveBeenCalledWith(
       "agents.sessions.event",
       expect.objectContaining({
+        // The worker manager derives the notification's invocation scope from companyId.
+        companyId,
         sessionId,
         runId: "run-1",
         eventType: "done",

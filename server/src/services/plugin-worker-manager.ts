@@ -67,6 +67,7 @@ import {
 } from "./login-command.js";
 import { logger } from "../middleware/logger.js";
 import { traceparentFromContextToken } from "../instrumentation.js";
+import { createPluginStreamBus, type PluginStreamBus, type StreamEventType } from "./plugin-stream-bus.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -796,6 +797,11 @@ export interface WorkerDiagnostics {
  * for starting/stopping all workers and routing RPC calls.
  */
 export interface PluginWorkerManager {
+  /**
+   * Fan-out bus for worker `ctx.streams.*` notifications. The SSE bridge route
+   * subscribes to it; every worker the manager starts publishes into it.
+   */
+  readonly streamBus?: PluginStreamBus;
   /** Subscribe after a worker successfully applies live company configuration. */
   onConfigApplied(listener: () => void): () => void;
   inspectIdleSleep?(hold: { ownerId: string; expiresAt: number }): Promise<{
@@ -2882,8 +2888,18 @@ export function createPluginWorkerHandle(
         );
         return;
       }
+      // Fail closed: a stream reaches SSE clients only under a company the host resolved
+      // (the active invocation, or a configured proactive company), never one the worker
+      // merely names. An idle worker with no scope cannot publish to any company.
       const allowedCompanyId = context.invocationScope?.companyId;
-      if (allowedCompanyId && companyId !== allowedCompanyId) {
+      if (!allowedCompanyId) {
+        log.warn(
+          { method: notification.method, companyId },
+          "dropping plugin stream notification without a resolved company scope",
+        );
+        return;
+      }
+      if (companyId !== allowedCompanyId) {
         log.warn(
           { method: notification.method, companyId, allowedCompanyId },
           "dropping plugin stream notification outside invocation company scope",
@@ -3650,6 +3666,8 @@ export interface PluginWorkerManagerOptions {
    * stays upstream admission only.
    */
   maxConcurrentDuplexRoutes?: number | null;
+  /** Stream bus the manager publishes worker stream notifications into. Defaults to a new bus. */
+  streamBus?: PluginStreamBus;
 }
 
 /**
@@ -3737,8 +3755,26 @@ export function createPluginWorkerManager(
   const duplexRouteSlots = createDuplexRouteSlotController(
     managerOptions?.maxConcurrentDuplexRoutes,
   );
+  const streamBus = managerOptions?.streamBus ?? createPluginStreamBus();
+  const streamEventTypes: Record<string, StreamEventType> = {
+    "streams.open": "open",
+    "streams.emit": "message",
+    "streams.close": "close",
+  };
+  // Bind each worker's stream notifications to the shared bus under its plugin id.
+  // The handle has already checked the notification against the invocation's company.
+  const publishStreamNotification = (pluginId: string) =>
+    (method: string, params: Record<string, unknown>) => {
+      const eventType = streamEventTypes[method];
+      const channel = typeof params.channel === "string" ? params.channel : "";
+      const companyId = typeof params.companyId === "string" ? params.companyId : "";
+      if (!eventType || !channel || !companyId) return;
+      const event = method === "streams.emit" ? params.event : { channel };
+      streamBus.publish(pluginId, channel, companyId, event, eventType);
+    };
 
   return {
+    streamBus,
     onConfigApplied(listener) {
       configApplied.add(listener);
       return () => { configApplied.delete(listener); };
@@ -3779,6 +3815,7 @@ export function createPluginWorkerManager(
         // Inject the shared process-scoped route-slot controller, unless the
         // caller already supplied its own (a test may inject its own).
         duplexRouteSlots,
+        onStreamNotification: publishStreamNotification(pluginId),
         ...options,
       });
       workers.set(pluginId, handle);

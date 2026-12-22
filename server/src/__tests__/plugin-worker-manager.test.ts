@@ -44,6 +44,7 @@ const INVOCATION_SCOPE_WORKER_ENTRYPOINT = path.join(
 );
 const TERMINATED_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-terminated.cjs");
 const EXECUTE_LOG_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-execute-log.cjs");
+const STREAM_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-stream.cjs");
 
 const TEST_MANIFEST: PaperclipPluginManifestV1 = {
   id: "test.plugin",
@@ -76,6 +77,37 @@ describe("worker configuration completion", () => {
       await manager.call("test.plugin", "configChanged", { companyId: "company-1", config: {} });
       expect(applied).toHaveBeenCalledTimes(1);
     } finally { unsubscribe(); await manager.stopAll(); }
+  });
+});
+
+describe("worker stream notifications", () => {
+  it("publishes scoped worker ctx.streams notifications to the stream bus and drops unscoped ones", async () => {
+    const manager = createPluginWorkerManager();
+    const received: Array<{ event: unknown; eventType: string }> = [];
+    const other = vi.fn();
+    expect(manager.streamBus).toBeDefined();
+    const unsubscribe = manager.streamBus!.subscribe("test.plugin", "demo:stream", "company-1",
+      (event, eventType) => received.push({ event, eventType }));
+    const unsubscribeOther = manager.streamBus!.subscribe("test.plugin", "demo:stream", "company-2", other);
+    try {
+      await manager.startWorker("test.plugin", {
+        entrypointPath: STREAM_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+        instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
+      });
+      await manager.call("test.plugin", "performAction", {
+        key: "demo", params: {}, companyId: "company-1",
+      });
+      await manager.call("test.plugin", "performAction", {
+        key: "forge-when-idle", params: {}, companyId: "company-1",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(received).toEqual([
+        { event: { channel: "demo:stream" }, eventType: "open" },
+        { event: { type: "delta", text: "hi" }, eventType: "message" },
+        { event: { channel: "demo:stream" }, eventType: "close" },
+      ]);
+      expect(other).not.toHaveBeenCalled();
+    } finally { unsubscribe(); unsubscribeOther(); await manager.stopAll(); }
   });
 });
 
