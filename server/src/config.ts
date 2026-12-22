@@ -22,6 +22,7 @@ import {
   type StorageProvider,
   inferBindModeFromHost,
   resolveRuntimeBind,
+  setAiGatewayInsecureHttpHosts,
   validateConfiguredBindMode,
 } from "@paperclipai/shared";
 import {
@@ -47,6 +48,9 @@ if (shouldLoadWorkingDirectoryEnv({
   isPaperclipEnvFile: isSameFile,
 })) {
   loadDotenv({ path: CWD_ENV_PATH, override: false, quiet: true });
+}
+if (process.env.PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS !== undefined) {
+  setAiGatewayInsecureHttpHosts(process.env.PAPERCLIP_AI_GATEWAY_INSECURE_HTTP_HOSTS);
 }
 
 if (basename(dirname(PAPERCLIP_ENV_FILE_PATH)) === ".paperclip") {
