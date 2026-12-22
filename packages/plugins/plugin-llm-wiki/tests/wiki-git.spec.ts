@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { commitWikiRoot, createWikiCommitScheduler, WIKI_GIT_AUTHOR, wikiGitDir 
 const roots: string[] = [];
 
 function tempRoot(): string {
-  const root = mkdtempSync(join(tmpdir(), "llm-wiki-git-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "llm-wiki-git-")));
   roots.push(root, wikiGitDir(root), `${root}-marker`);
   return root;
 }
